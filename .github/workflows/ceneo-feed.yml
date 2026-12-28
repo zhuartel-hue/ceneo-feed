@@ -10,6 +10,7 @@ on:
     paths: [.github/workflows/ceneo-feed.yml]
 permissions:
   contents: write
+  actions: read
 concurrency:
   group: ceneo-feed
   cancel-in-progress: false
@@ -18,7 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Pobierz plik ze sklepu
+        id: pobierz
         env:
+          GH_TOKEN: ${{ github.token }}
           SRC: https://margotsystem.com/collections/wolnostojace?view=ceneo
           UA: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36
         run: |
@@ -29,8 +32,25 @@ jobs:
             if [ "$code" = "200" ] && python3 -c "import sys,xml.etree.ElementTree as E; r=E.parse('new.xml').getroot(); n=len(r.findall('o')); print('ofert:',n); sys.exit(0 if r.tag=='offers' and n>0 else 1)"; then ok=1; break; fi
             sleep $((i*20))
           done
-          if [ $ok != 1 ]; then echo "Brak poprawnego pliku - zostaje poprzednia wersja."; exit 1; fi
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          if [ $ok = 1 ]; then exit 0; fi
+          echo "Brak poprawnego pliku - zostaje poprzednia wersja."
+          # Sklep odrzuca część maszyn GitHuba (403), a kolejne uruchomienie zwykle
+          # przechodzi. Błąd (i mail) dopiero, gdy od 24 h żadne pobranie się nie udało.
+          # Liczy się krok publikacji, bo samo uruchomienie bywa zielone bez pobrania.
+          od=$(date -u -d '24 hours ago' +%FT%TZ)
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?status=success&per_page=30&created=>=$od" --jq '.workflow_runs[].id')
+          for id in $runs; do
+            kiedy=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" --jq '.jobs[].steps[] | select((.name | startswith("Opublikuj")) and .conclusion == "success") | .completed_at')
+            if [ -n "$kiedy" ]; then
+              echo "::warning::Sklep odrzucił pobranie. Ostatnie udane: $kiedy, plik dla Ceneo zostaje bez zmian."
+              exit 0
+            fi
+          done
+          echo "::error::Od 24 godzin nie udało się pobrać pliku dla Ceneo."
+          exit 1
       - name: Opublikuj (gałąź gh-pages)
+        if: steps.pobierz.outputs.ok == '1'
         run: |
           set -eu
           git config --global user.name "ceneo-feed-bot"
